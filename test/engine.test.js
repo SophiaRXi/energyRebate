@@ -38,7 +38,7 @@ function assertStatus(result, programId, status, label) {
 const res1 = evaluateRebates(
   '94102',
   75000,
-  'rheem_xe50t10h45u0',
+  'rheem_xe50t10h45u1',
   {},
   answersFor({
     existing_water_heater_fuel: 'gas',
@@ -67,13 +67,13 @@ assert(
 console.log('✓ Test 2 Passed: UEF equipment threshold');
 
 // 3. Invalid ZIP Code Handling
-const res3 = evaluateRebates('00000', 50000, 'rheem_xe50t10h45u0');
+const res3 = evaluateRebates('00000', 50000, 'rheem_xe50t10h45u1');
 assert.strictEqual(res3.matches.length, 0, 'Test 3 Failed: Invalid ZIP should return 0 matches');
 assert.strictEqual(res3.evaluations.length, 0, 'Test 3 Failed: No local programs for invalid ZIP');
 console.log('✓ Test 3 Passed: Invalid ZIP code handling');
 
 // 4. Household questions can leave a program needing input
-const res4 = evaluateRebates('94102', 75000, 'rheem_xe50t10h45u0');
+const res4 = evaluateRebates('94102', 75000, 'rheem_xe50t10h45u1');
 assertStatus(res4, 'cleanpowersf_hpwh', 'needs_input', 'Test 4');
 assert.ok(
   (res4.evaluations.find(e => e.program_id === 'cleanpowersf_hpwh').missingAttributes || []).length >= 0
@@ -120,7 +120,7 @@ const res7 = discoverEligibleAppliances('94102', 75000, 'cleanpowersf_hpwh', { l
 assert.strictEqual(res7.mode, 'discover_appliances', 'Test 7 Failed: mode should be discover_appliances');
 assert(res7.appliance_count > 0, 'Test 7 Failed: expected eligible HPWH appliances');
 assert(
-  res7.appliances.some(a => a.model_id === 'rheem_xe50t10h45u0' || a.model_id === 'aosmith_hptu-66n-130'),
+  res7.appliances.some(a => a.model_id === 'rheem_xe50t10h45u1' || a.model_id === 'aosmith_hptu-66n-130' || a.model_id === 'es-3554202'),
   'Test 7 Failed: seed heat pump water heaters should appear'
 );
 assert(

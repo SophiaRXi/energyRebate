@@ -37,12 +37,13 @@ function isVerifiedCurrentPrice(row, brand, modelNumber) {
   const model = normalizeIdentity(modelNumber);
   const title = normalizeIdentity(row.product_name);
   const brandKey = normalizeIdentity(brand);
+  const urlKey = normalizeIdentity(decodeURIComponent(String(row.url || '')));
+  const modelOk = model.length >= 5 && (title.includes(model) || urlKey.includes(model));
+  const brandOk = brandKey.length > 0 && (title.includes(brandKey) || urlKey.includes(brandKey));
   return Number(row.price) >= 5
     && Number(row.match_score) === 100
-    && model.length >= 5
-    && title.includes(model)
-    && brandKey.length > 0
-    && title.includes(brandKey)
+    && modelOk
+    && brandOk
     && hasApprovedRetailUrl(row.store, row.url)
     && Number.isFinite(checkedAt)
     && age >= 0
@@ -210,7 +211,11 @@ function buildAppliancePoolQuery(program, requirements, options = {}) {
   const params = [...categories];
 
   let sql = `
-    SELECT a.model_id, a.category, a.brand
+    SELECT a.model_id, a.category, a.brand, a.model_number,
+           CASE WHEN EXISTS (
+             SELECT 1 FROM retail_listings r
+             WHERE r.model_id = a.model_id AND r.price IS NOT NULL
+           ) THEN 1 ELSE 0 END AS has_retail
     FROM appliances a
     WHERE a.category IN (${catPlaceholders})
   `;
@@ -236,8 +241,20 @@ function buildAppliancePoolQuery(program, requirements, options = {}) {
   }
 
   sql = appendRequirementFilters(sql, params, requirements);
+  // Prefer buyable/exact major-brand SKUs over alphabetical obscure partners.
   sql += `
-    ORDER BY a.brand COLLATE NOCASE, a.model_id
+    ORDER BY has_retail DESC,
+      CASE WHEN COALESCE(a.model_number, '') LIKE '%*%' THEN 1 ELSE 0 END,
+      CASE
+        WHEN LOWER(a.brand) IN (
+          'rheem', 'ruud', 'a. o. smith', 'bradford white', 'ge', 'ge profile',
+          'bosch', 'carrier', 'lg', 'american', 'state', 'richmond', 'rinnai',
+          'friedrich', 'lochinvar', 'noritz', 'midea'
+        ) THEN 0
+        ELSE 1
+      END,
+      a.brand COLLATE NOCASE,
+      a.model_id
     LIMIT ?
   `;
   params.push(options.limit);
@@ -268,15 +285,26 @@ function getAppliancesForProgram(program, requirements, options = {}) {
     limit,
     seedOnly: true
   });
-  const seed = db.prepare(seedQuery.sql).all(...seedQuery.params);
-  if (seed.length >= limit) return seed;
+  const seed = dedupeApplianceCandidates(db.prepare(seedQuery.sql).all(...seedQuery.params));
+  if (seed.length >= limit) return seed.slice(0, limit);
 
   const remaining = limit - seed.length;
+  // Over-fetch ES rows, then diversify so one alphabetically-first brand
+  // (e.g. 1HVAC / ACIQ) cannot dominate the consumer-facing list.
+  const poolSize = Math.min(Math.max(remaining * 8, 40), 200);
   const esRows = getEnergyStarAppliancesForProgram(program, requirements, {
     ...options,
-    limit: remaining
+    limit: poolSize
   });
-  return seed.concat(esRows);
+  const seedModels = new Set(
+    seed.map(row => normalizeIdentity(row.model_number)).filter(Boolean)
+  );
+  const esFiltered = esRows.filter(row => {
+    const key = normalizeIdentity(row.model_number);
+    return !key || !seedModels.has(key);
+  });
+  const picked = rankAndDiversifyAppliances(esFiltered, remaining);
+  return seed.concat(picked);
 }
 
 function getAttributesForModels(modelIds, attributeNames = null) {
@@ -311,6 +339,60 @@ function getRetailListings(modelIds) {
   }
 }
 
+const MAJOR_CONSUMER_BRANDS = new Set([
+  'rheem', 'ruud', 'a. o. smith', 'ao smith', 'aosmith', 'bradford white',
+  'ge', 'ge profile', 'ge appliances', 'bosch', 'carrier', 'lg', 'american',
+  'state', 'richmond', 'rinnai', 'whirlpool', 'kenmore', 'friedrich',
+  'lochinvar', 'noritz', 'midea', 'samsung'
+]);
+
+function isGenericModelName(name, modelNumber = '') {
+  const n = String(name || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+  if (!n || n.length < 8) return true;
+  if (modelNumber && normalizeIdentity(name) === normalizeIdentity(modelNumber)) return true;
+  return [
+    'heat pump',
+    'heat pump water heater',
+    'water heater',
+    'hybrid water heater',
+    'electric water heater',
+    'gas water heater',
+    'aciq',
+    'aciq series',
+    'series'
+  ].includes(n);
+}
+
+function categoryProductLabel(category) {
+  const cat = String(category || '').toLowerCase();
+  if (cat === 'water_heater') return 'heat pump water heater';
+  if (cat === 'heat_pump') return 'heat pump';
+  if (cat === 'induction_stove' || cat === 'electric_cooking') return 'induction range / cooktop';
+  if (cat === 'clothes_dryer') return 'electric clothes dryer';
+  return cat.replace(/_/g, ' ') || 'appliance';
+}
+
+function consumerBrand(brand, modelNumber) {
+  const raw = String(brand || '').trim();
+  const model = String(modelNumber || '').toLowerCase();
+  // ENERGY STAR lists some ACIQ units under partner "1HVAC".
+  if (/^1hvac$/i.test(raw) && model.includes('aciq')) return 'ACIQ';
+  if (/^aciq$/i.test(raw)) return 'ACIQ';
+  return prettyBrand(raw);
+}
+
+function prettyModelNumber(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return '';
+  return raw
+    .split(/\s+/)
+    .map(part => part.replace(/[a-z]+/gi, chunk => chunk.toUpperCase()))
+    .join(' ');
+}
+
 function buildDisplayName(appliance, attrsByName, retailRows) {
   const catalog = (retailRows || []).find(r => r.store === 'catalog' && r.product_name);
   if (catalog) return prettyLabel(catalog.product_name);
@@ -319,16 +401,42 @@ function buildDisplayName(appliance, attrsByName, retailRows) {
     .filter(r => r.product_name && r.store !== 'catalog')
     .sort((a, b) => Number(b.match_score || 0) - Number(a.match_score || 0))[0];
   if (storeName && Number(storeName.match_score || 0) >= 5) {
-    return prettyLabel(storeName.product_name);
+    const title = prettyLabel(storeName.product_name);
+    const modelNumber = prettyModelNumber(attrsByName.model_number || appliance.model_number);
+    if (modelNumber && !normalizeIdentity(title).includes(normalizeIdentity(modelNumber))) {
+      return `${title} · Model ${modelNumber}`;
+    }
+    return title;
   }
 
-  const brand = prettyBrand(appliance.brand);
-  const modelName = prettyLabel(attrsByName.model_name || '');
-  if (modelName && brand && modelName.toLowerCase().includes(String(appliance.brand || '').toLowerCase())) {
-    return modelName;
+  const modelNumber = prettyModelNumber(attrsByName.model_number || appliance.model_number);
+  const brand = consumerBrand(appliance.brand, modelNumber || attrsByName.model_number);
+  const rawName = attrsByName.model_name || '';
+
+  if (!isGenericModelName(rawName, modelNumber || attrsByName.model_number)) {
+    let title = prettyLabel(rawName);
+    const brandToken = String(brand || '').toLowerCase().split(/\s+/)[0];
+    if (brand && brandToken && !title.toLowerCase().includes(brandToken)) {
+      title = `${brand} ${title}`;
+    }
+    if (modelNumber && !normalizeIdentity(title).includes(normalizeIdentity(modelNumber))) {
+      return `${title} · Model ${modelNumber}`;
+    }
+    return title;
   }
-  return [brand, modelName].filter(Boolean).join(' ').trim()
-    || attrsByName.model_number
+
+  const gallons = Number(attrsByName.storage_volume);
+  const size = Number.isFinite(gallons) && gallons > 0
+    ? `${Math.round(gallons)}-gal `
+    : '';
+  const product = `${size}${categoryProductLabel(appliance.category)}`.trim();
+  const parts = [];
+  if (brand) parts.push(brand);
+  if (product) parts.push(product);
+  if (modelNumber) parts.push(`Model ${modelNumber}`);
+  return parts.join(' · ')
+    || modelNumber
+    || brand
     || appliance.model_id;
 }
 
@@ -339,10 +447,16 @@ function prettyBrand(value) {
     lg: 'LG',
     aosmith: 'A. O. Smith',
     'ao smith': 'A. O. Smith',
+    'a. o. smith': 'A. O. Smith',
     rheem: 'Rheem',
+    ruud: 'Ruud',
     bosch: 'Bosch',
     carrier: 'Carrier',
-    friedrich: 'Friedrich'
+    friedrich: 'Friedrich',
+    'bradford white': 'Bradford White',
+    'ge profile': 'GE Profile',
+    aciq: 'ACIQ',
+    '1hvac': '1HVAC'
   };
   return specials[raw.toLowerCase()] || prettyLabel(raw);
 }
@@ -354,11 +468,91 @@ function prettyLabel(value) {
     .filter(Boolean)
     .map(part => {
       const low = part.toLowerCase();
-      if (['ge', 'lg', 'btu', 'uef', 'hp', 'ids'].includes(low)) return low.toUpperCase();
+      if (['ge', 'lg', 'btu', 'uef', 'hp', 'ids', 'aciq'].includes(low)) return low.toUpperCase();
       if (low === 'a.' || low === 'o.') return low.toUpperCase();
       return part.charAt(0).toUpperCase() + part.slice(1);
     })
     .join(' ');
+}
+
+function brandPriority(brand) {
+  const key = String(brand || '').toLowerCase().trim();
+  if (MAJOR_CONSUMER_BRANDS.has(key)) return 0;
+  if (key === '1hvac' || key === 'aciq') return 2;
+  return 1;
+}
+
+function sortApplianceCandidates(rows) {
+  return [...(rows || [])].sort((a, b) => {
+    const aRetail = Number(a.has_retail || 0);
+    const bRetail = Number(b.has_retail || 0);
+    if (bRetail !== aRetail) return bRetail - aRetail;
+    const aMajor = brandPriority(a.brand);
+    const bMajor = brandPriority(b.brand);
+    if (aMajor !== bMajor) return aMajor - bMajor;
+    const aWild = String(a.model_number || '').includes('*') ? 1 : 0;
+    const bWild = String(b.model_number || '').includes('*') ? 1 : 0;
+    if (aWild !== bWild) return aWild - bWild;
+    const brandCmp = String(a.brand || '').localeCompare(String(b.brand || ''), undefined, {
+      sensitivity: 'base'
+    });
+    if (brandCmp) return brandCmp;
+    return String(a.model_id || '').localeCompare(String(b.model_id || ''));
+  });
+}
+
+function dedupeApplianceCandidates(rows) {
+  const seen = new Set();
+  const out = [];
+  for (const row of rows || []) {
+    const modelKey = normalizeIdentity(row.model_number);
+    const key = modelKey || String(row.model_id || '').toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(row);
+  }
+  return out;
+}
+
+function diversifyApplianceCandidates(rows, limit) {
+  const byBrand = new Map();
+  for (const row of rows) {
+    const key = String(row.brand || 'unknown').toLowerCase();
+    if (!byBrand.has(key)) byBrand.set(key, []);
+    byBrand.get(key).push(row);
+  }
+
+  const out = [];
+  let round = 0;
+  while (out.length < limit) {
+    let added = false;
+    for (const list of byBrand.values()) {
+      if (round < list.length) {
+        out.push(list[round]);
+        added = true;
+        if (out.length >= limit) break;
+      }
+    }
+    if (!added) break;
+    round += 1;
+  }
+  return out;
+}
+
+/**
+ * Keep discovery lists useful: prefer priced/major-brand models and avoid
+ * dumping one obscure brand alphabetically.
+ */
+function rankAndDiversifyAppliances(rows, limit) {
+  const deduped = dedupeApplianceCandidates(sortApplianceCandidates(rows));
+  const preferred = deduped.filter(row => brandPriority(row.brand) < 2);
+  const niche = deduped.filter(row => brandPriority(row.brand) >= 2);
+
+  const out = diversifyApplianceCandidates(preferred, limit);
+  if (out.length < limit) {
+    out.push(...diversifyApplianceCandidates(niche, limit - out.length));
+  }
+  return out;
 }
 
 function getApplianceSummaries(modelIds) {
@@ -455,9 +649,34 @@ function getApplianceSummaries(modelIds) {
         fetched_at: r.fetched_at || null,
         url: r.url || null
       }));
+    row.buy_links = buildBuySearchLinks(row.brand, row.model_number || attrsByModel.get(modelId)?.model_number);
   }
 
   return modelIds.map(id => byModel.get(id)).filter(Boolean);
+}
+
+/** Fallback retailer search links when no verified in-stock price is stored. */
+function buildBuySearchLinks(brand, modelNumber) {
+  const query = [brand, modelNumber].filter(Boolean).join(' ').trim();
+  if (!query) return [];
+  const q = encodeURIComponent(query);
+  return [
+    {
+      store: 'home_depot',
+      store_label: 'Search Home Depot',
+      url: `https://www.homedepot.com/s/${q}`
+    },
+    {
+      store: 'lowes',
+      store_label: "Search Lowe's",
+      url: `https://www.lowes.com/search?searchTerm=${q}`
+    },
+    {
+      store: 'bing_shopping',
+      store_label: 'Search Bing Shopping',
+      url: `https://www.bing.com/shop?q=${q}`
+    }
+  ];
 }
 
 /**

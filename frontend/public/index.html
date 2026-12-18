@@ -415,7 +415,7 @@
       const a = data.appliance || {};
       resDiv.innerHTML = `
         <h2 style="margin-top:0;">${escapeHtml(a.display_name || a.brand || 'Appliance')}</h2>
-        ${renderPriceRow(a.prices)}
+        ${renderPriceRow(a.prices, a.buy_links)}
         <p class="meta">
           Model # ${escapeHtml(a.model_number || 'n/a')}
           · Internal ID ${escapeHtml(a.model_id || '')}
@@ -448,13 +448,20 @@
       return Number.isNaN(date.getTime()) ? 'unknown date' : date.toLocaleDateString();
     }
 
-    function renderPriceRow(prices) {
-      if (!prices || prices.length === 0) {
-        return `<div class="price-row"><span class="price-chip missing">No verified current retail price</span></div>`;
-      }
-      return `<div class="price-row">${prices.map(p =>
+    function renderPriceRow(prices, buyLinks) {
+      const verified = (prices || []).map(p =>
         `<a class="price-chip" href="${escapeHtml(p.url)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(p.product_name)}">${escapeHtml(p.store_label)} ${new Intl.NumberFormat(undefined, { style: 'currency', currency: p.currency || 'USD' }).format(Number(p.price))} · checked ${escapeHtml(displayDate(p.fetched_at))}</a>`
-      ).join('')}</div>`;
+      );
+      if (verified.length) {
+        return `<div class="price-row">${verified.join('')}</div>`;
+      }
+      const searches = (buyLinks || []).map(link =>
+        `<a class="price-chip missing" href="${escapeHtml(link.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(link.store_label)}</a>`
+      );
+      if (searches.length) {
+        return `<div class="price-row"><span class="price-chip missing">No verified price yet</span>${searches.join('')}</div>`;
+      }
+      return `<div class="price-row"><span class="price-chip missing">No verified current retail price</span></div>`;
     }
 
     function renderSourceNote(sources) {
@@ -474,10 +481,13 @@
       const highlights = Object.entries(a.highlights || {})
         .map(([k, v]) => `${k}=${v}`)
         .join(', ');
+      const modelNumber = a.model_number
+        ? `<div class="hint"><strong>Model #</strong> ${escapeHtml(String(a.model_number).toUpperCase())}</div>`
+        : '';
       return `<div class="appliance-card">
         <span class="product-name">${escapeHtml(a.display_name || a.brand || a.model_id)}</span>
-        ${renderPriceRow(a.prices)}
-        <div class="hint">Model # ${escapeHtml(a.model_number || 'n/a')} · ID ${escapeHtml(a.model_id)}</div>
+        ${renderPriceRow(a.prices, a.buy_links)}
+        ${modelNumber}
         <div class="hint">${escapeHtml(highlights || 'No highlight attributes')}</div>
       </div>`;
     }

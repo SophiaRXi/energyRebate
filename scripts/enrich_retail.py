@@ -141,13 +141,23 @@ def normalize_identity(value: str) -> str:
     return re.sub(r'[^a-z0-9]+', '', (value or '').lower())
 
 
-def score_offer(title: str, model_number: str, brand: str) -> int:
+def score_offer(title: str, model_number: str, brand: str, url: str = '') -> int:
     model = normalize_identity(model_number)
     title_key = normalize_identity(title)
     brand_key = normalize_identity(brand)
+    url_key = normalize_identity(urllib.parse.unquote(url or ''))
     if len(model) < 5 or not brand_key:
         return 0
-    return 100 if model in title_key and brand_key in title_key else 0
+    # Prefer brand+model in the visible title. Bing shopping cards often omit one
+    # of those from the short title, so also accept brand+model proven in the
+    # direct retailer product URL.
+    if model in title_key and brand_key in title_key:
+        return 100
+    if store_for_url(url) and model in url_key and brand_key in url_key:
+        return 100
+    if brand_key in title_key and model in url_key and store_for_url(url):
+        return 100
+    return 0
 
 
 def store_for_url(url: str) -> str | None:
@@ -166,6 +176,45 @@ def store_for_url(url: str) -> str | None:
     return None
 
 
+def _decode_tracking_values(value: str) -> list[str]:
+    """Expand Bing/DoubleClick tracking payloads into candidate destination URLs."""
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def add(item: str) -> None:
+        text = (item or '').strip()
+        if not text or text in seen:
+            return
+        seen.add(text)
+        found.append(text)
+
+    add(value)
+    add(urllib.parse.unquote(value))
+
+    for raw in list(found):
+        encoded = raw[2:] if raw.startswith('a1') else raw
+        encoded += '=' * (-len(encoded) % 4)
+        for decoder in (base64.urlsafe_b64decode, base64.b64decode):
+            try:
+                decoded = decoder(encoded).decode('utf-8', 'replace')
+            except (ValueError, binascii.Error):
+                continue
+            add(decoded)
+            add(urllib.parse.unquote(decoded))
+
+    for raw in list(found):
+        for match in re.finditer(r'(?:ds_dest_url|adurl|u|url|dest_url)=([^&]+)', raw, re.I):
+            add(urllib.parse.unquote(match.group(1)))
+        for match in re.finditer(
+            r'https?://(?:www\.)?(?:homedepot\.com|lowes\.com)[^\s"\'<>\\]+',
+            urllib.parse.unquote(raw),
+            re.I,
+        ):
+            add(match.group(0).rstrip(').,;'))
+
+    return found
+
+
 def resolve_retailer_url(url: str) -> str:
     """Unwrap Bing's common tracking links and return only an allowed store URL."""
     absolute = urllib.parse.urljoin('https://www.bing.com', html_lib.unescape(url or '').strip())
@@ -181,23 +230,16 @@ def resolve_retailer_url(url: str) -> str:
         return ''
 
     query = urllib.parse.parse_qs(parsed.query)
-    candidates = []
+    candidates: list[str] = []
     for key in ('u', 'url', 'target', 'r'):
         for value in query.get(key, []):
-            value = urllib.parse.unquote(value)
-            candidates.append(value)
-            if value.startswith('a1'):
-                encoded = value[2:]
-                encoded += '=' * (-len(encoded) % 4)
-                try:
-                    candidates.append(base64.urlsafe_b64decode(encoded).decode('utf-8', 'replace'))
-                except (ValueError, binascii.Error):
-                    continue
+            candidates.extend(_decode_tracking_values(value))
+    candidates.extend(_decode_tracking_values(absolute))
 
     for candidate in candidates:
         candidate = urllib.parse.unquote(candidate)
         if store_for_url(candidate):
-            return urllib.parse.urljoin('https://www.bing.com', candidate)
+            return candidate
     return ''
 
 
@@ -295,7 +337,12 @@ def search_retail(brand: str, model_number: str) -> list[dict]:
     # Keep the best-scoring offer per store.
     best: dict[str, dict] = {}
     for offer in offers:
-        offer['score'] = score_offer(offer['product_name'], model_number, brand)
+        offer['score'] = score_offer(
+            offer['product_name'],
+            model_number,
+            brand,
+            offer.get('url', ''),
+        )
         if offer['score'] < 100 or not store_for_url(offer.get('url', '')):
             continue
         prev = best.get(offer['store'])
@@ -435,10 +482,37 @@ def apply_to_db(rows: list[dict]) -> None:
     conn.close()
 
 
+def load_targets_by_ids(conn: sqlite3.Connection, model_ids: list[str]) -> list[dict]:
+    if not model_ids:
+        return []
+    placeholders = ','.join('?' for _ in model_ids)
+    rows = conn.execute(
+        f"""
+        SELECT a.model_id, a.brand, a.model_number
+        FROM appliances a
+        WHERE a.model_id IN ({placeholders})
+        """,
+        [mid.lower() for mid in model_ids],
+    ).fetchall()
+    by_id = {r[0]: r for r in rows}
+    targets = []
+    for mid in model_ids:
+        row = by_id.get(mid.lower())
+        if not row:
+            continue
+        targets.append({
+            'model_id': row[0],
+            'brand': row[1] or '',
+            'model_number': row[2] or '',
+        })
+    return targets
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description='Enrich appliances with retail names/prices')
     parser.add_argument('--limit', type=int, default=40, help='Max appliances to enrich')
     parser.add_argument('--seed-only', action='store_true', help='Only enrich non-ENERGY-STAR seed models')
+    parser.add_argument('--model-ids', default='', help='Comma-separated appliance model_id list')
     parser.add_argument('--apply-db', action='store_true', help='Upsert results into rebates.db')
     parser.add_argument('--sleep', type=float, default=1.5, help='Delay between Bing requests')
     args = parser.parse_args()
@@ -447,7 +521,11 @@ def main() -> None:
         raise SystemExit(f'Database not found at {DB_PATH}. Run npm run build:db first.')
 
     conn = sqlite3.connect(DB_PATH)
-    targets = load_targets(conn, args.limit, args.seed_only)
+    if args.model_ids.strip():
+        ids = [part.strip() for part in args.model_ids.split(',') if part.strip()]
+        targets = load_targets_by_ids(conn, ids)
+    else:
+        targets = load_targets(conn, args.limit, args.seed_only)
     conn.close()
 
     existing = read_existing_csv()
@@ -474,9 +552,16 @@ def main() -> None:
         kept = 0
         now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace('+00:00', 'Z')
         for offer in offers:
+            model_key = normalize_identity(model_number)
+            brand_key = normalize_identity(brand)
+            title_key = normalize_identity(offer['product_name'])
+            url_key = normalize_identity(urllib.parse.unquote(offer.get('url', '')))
+            model_ok = model_key in title_key or model_key in url_key
+            brand_ok = brand_key in title_key or brand_key in url_key
             if (
                 offer.get('score') != 100
-                or normalize_identity(model_number) not in normalize_identity(offer['product_name'])
+                or not model_ok
+                or not brand_ok
                 or store_for_url(offer.get('url', '')) != offer.get('store')
             ):
                 print(f'  skip unverified {offer["store"]} · {offer["product_name"][:60]}')

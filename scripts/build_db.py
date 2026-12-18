@@ -391,13 +391,19 @@ if retail_file.exists():
                 ).fetchone()
                 expected_model = appliance[1] if appliance else None
                 expected_brand = appliance[0] if appliance else None
+                title_key = normalize_identity(product_name)
+                url_key = normalize_identity(url)
+                model_key = normalize_identity(expected_model or '')
+                brand_key = normalize_identity(expected_brand or '')
+                model_ok = bool(model_key) and (model_key in title_key or model_key in url_key)
+                brand_ok = bool(brand_key) and (brand_key in title_key or brand_key in url_key)
                 if (
                     store not in {'home_depot', 'lowes'}
                     or not valid_retailer_url(store, url)
                     or not expected_model
                     or normalize_identity(model_number) != normalize_identity(expected_model)
-                    or normalize_identity(expected_model) not in normalize_identity(product_name)
-                    or normalize_identity(expected_brand or '') not in normalize_identity(product_name)
+                    or not model_ok
+                    or not brand_ok
                     or match_score != 100
                     or not fetched_at
                     or price < 5
